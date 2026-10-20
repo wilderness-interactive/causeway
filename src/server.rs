@@ -239,6 +239,54 @@ pub struct UploadFileParams {
     pub selector: String,
     #[schemars(description = "Absolute path to the file to upload")]
     pub file_path: String,
+    #[schemars(description = "A piece of the URL of the frame whose document holds the input (e.g. \"payments.google.com\"), when the input lives inside an iframe rather than the page's own document. Without it the page's own document is searched.")]
+    pub frame: Option<String>,
+    #[schemars(description = "Upload within a specific tab (target_id from list_tabs/new_tab) instead of the default tab. Pass this for concurrent multi-agent use so each agent only ever touches its own tab.")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TypeTextAtParams {
+    #[schemars(description = "X coordinate, in CSS pixels of the viewport, of the field to type into (inside an iframe or not)")]
+    pub x: f64,
+    #[schemars(description = "Y coordinate, in CSS pixels of the viewport, of that field")]
+    pub y: f64,
+    #[schemars(description = "The text to type")]
+    pub text: String,
+    #[schemars(description = "Type within a specific tab (target_id from list_tabs/new_tab) instead of the default tab.")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct DropFileParams {
+    #[schemars(description = "Absolute path to the file to drop")]
+    pub file_path: String,
+    #[schemars(description = "X coordinate, in CSS pixels of the viewport, of the drop zone (inside an iframe or not)")]
+    pub x: f64,
+    #[schemars(description = "Y coordinate, in CSS pixels of the viewport, of the drop zone")]
+    pub y: f64,
+    #[schemars(description = "Drop within a specific tab (target_id from list_tabs/new_tab) instead of the default tab.")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ReadFrameTextParams {
+    #[schemars(description = "A piece of the URL of the iframe whose text to read (e.g. \"payments.google.com\")")]
+    pub frame: String,
+    #[schemars(description = "Read within a specific tab (target_id from list_tabs/new_tab) instead of the default tab.")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct UploadFileViaChooserParams {
+    #[schemars(description = "Absolute path to the file to upload")]
+    pub file_path: String,
+    #[schemars(description = "X coordinate, in CSS pixels of the viewport, of the control that opens the file picker (a Browse button, inside an iframe or not)")]
+    pub x: f64,
+    #[schemars(description = "Y coordinate, in CSS pixels of the viewport, of that control")]
+    pub y: f64,
+    #[schemars(description = "How long to wait for the picker to open after the click, in milliseconds (default 10000)")]
+    pub timeout_ms: Option<u64>,
     #[schemars(description = "Upload within a specific tab (target_id from list_tabs/new_tab) instead of the default tab. Pass this for concurrent multi-agent use so each agent only ever touches its own tab.")]
     pub target_id: Option<String>,
 }
@@ -713,6 +761,54 @@ pub struct CausewayServer {
     tool_router: ToolRouter<Self>,
 }
 
+/// The backend node id of the first <input type="file"> in a node described whole (DOM.describeNode
+/// with pierce): its children, its shadow roots and the documents of the frames inside it are all walked.
+fn first_file_input_backend_node_id(node: &serde_json::Value) -> Option<i64> {
+    let is_input = node.get("nodeName").and_then(|n| n.as_str()) == Some("INPUT");
+    if is_input {
+        let attributes: Vec<&str> = node.get("attributes").and_then(|a| a.as_array()).into_iter().flatten()
+            .filter_map(|a| a.as_str()).collect();
+        let is_file = attributes.chunks(2).any(|pair| pair.len() == 2 && pair[0].eq_ignore_ascii_case("type") && pair[1].eq_ignore_ascii_case("file"));
+        if is_file {
+            return node.get("backendNodeId").and_then(|n| n.as_i64());
+        }
+    }
+    let inside = ["children", "shadowRoots"].iter()
+        .filter_map(|key| node.get(*key).and_then(|v| v.as_array()))
+        .flatten()
+        .chain(node.get("contentDocument").into_iter())
+        .chain(node.get("templateContent").into_iter());
+    for child in inside {
+        if let Some(found) = first_file_input_backend_node_id(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Every non-blank text node inside a node described whole, in document order: children, shadow roots
+/// and the documents of frames inside it are all walked; script and style text is left out.
+fn collect_text_nodes(node: &serde_json::Value, lines: &mut Vec<String>) {
+    let name = node.get("nodeName").and_then(|n| n.as_str()).unwrap_or("");
+    if name == "SCRIPT" || name == "STYLE" || name == "NOSCRIPT" {
+        return;
+    }
+    if node.get("nodeType").and_then(|t| t.as_i64()) == Some(3) {
+        let text = node.get("nodeValue").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !text.is_empty() {
+            lines.push(text.to_owned());
+        }
+        return;
+    }
+    let inside = ["children", "shadowRoots"].iter()
+        .filter_map(|key| node.get(*key).and_then(|v| v.as_array()))
+        .flatten()
+        .chain(node.get("contentDocument").into_iter());
+    for child in inside {
+        collect_text_nodes(child, lines);
+    }
+}
+
 #[tool_router]
 impl CausewayServer {
     pub fn new(live: Arc<LiveConnection>, port: u16, browser_config: BrowserConfig) -> Self {
@@ -1103,10 +1199,10 @@ impl CausewayServer {
         ))
     }
 
-    #[tool(description = "Set files on a <input type=\"file\"> element via CDP — bypasses the OS file picker entirely, no dialog opens. Provide the absolute path to the file.")]
+    #[tool(description = "Set files on a <input type=\"file\"> element via CDP — bypasses the OS file picker entirely, no dialog opens. Provide the absolute path to the file. When the input lives inside an iframe (a payments or identity frame, say), name the frame by a piece of its URL and the input is found in that frame's own document.")]
     async fn upload_file(
         &self,
-        Parameters(UploadFileParams { selector, file_path, target_id }): Parameters<UploadFileParams>,
+        Parameters(UploadFileParams { selector, file_path, frame, target_id }): Parameters<UploadFileParams>,
     ) -> Result<CallToolResult, McpError> {
         // Verify the file exists before attempting to set it.
         let path = std::path::Path::new(&file_path);
@@ -1115,6 +1211,74 @@ impl CausewayServer {
                 format!("File not found: {file_path}"),
                 None,
             ));
+        }
+
+        let filename = path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&file_path);
+
+        if let Some(url_piece) = frame.as_deref() {
+            // The input is in a frame's document. Scripts in the page cannot reach a frame of another
+            // origin, but the DOM agent can: find the iframe by its URL, step into its document, find
+            // the input there, and set the file on it by its node id.
+            let root = self.execute_reconnect(target_id.as_deref(), commands::get_document_root())
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to read the page's document: {e}"), None))?
+                .get("root").and_then(|r| r.get("nodeId")).and_then(|n| n.as_i64())
+                .ok_or_else(|| McpError::internal_error("The page's document has no node id".to_owned(), None))?;
+            let iframe_selector = format!("iframe[src*={}]", serde_json::to_string(url_piece).unwrap());
+            let iframe = self.execute_reconnect(target_id.as_deref(), commands::query_selector_in(root, &iframe_selector))
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to look for the frame: {e}"), None))?
+                .get("nodeId").and_then(|n| n.as_i64()).filter(|n| *n != 0)
+                .ok_or_else(|| McpError::invalid_params(
+                    format!("No frame whose URL contains \"{url_piece}\" is in the page"),
+                    None,
+                ))?;
+            let described = self.execute_reconnect(target_id.as_deref(), commands::describe_node_with_its_document(iframe))
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to describe the frame: {e}"), None))?;
+            let document_backend_id = described
+                .get("node").and_then(|n| n.get("contentDocument")).and_then(|d| d.get("backendNodeId")).and_then(|n| n.as_i64())
+                .ok_or_else(|| McpError::internal_error(
+                    format!("The frame whose URL contains \"{url_piece}\" has no document the DOM agent can see (an out-of-process frame)"),
+                    None,
+                ))?;
+            let frame_document = self.execute_reconnect(target_id.as_deref(), commands::push_backend_nodes(&[document_backend_id]))
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to address the frame's document: {e}"), None))?
+                .get("nodeIds").and_then(|ids| ids.as_array()).and_then(|ids| ids.first()).and_then(|n| n.as_i64())
+                .ok_or_else(|| McpError::internal_error("The frame's document was given no node id".to_owned(), None))?;
+            let found = self.execute_reconnect(target_id.as_deref(), commands::query_selector_in(frame_document, &selector))
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to find element in the frame: {e}"), None))?;
+            let node_id = found.get("nodeId").and_then(|v| v.as_i64()).filter(|n| *n != 0);
+            if let Some(node_id) = node_id {
+                self.execute_reconnect(target_id.as_deref(), commands::set_file_input_files_by_node(node_id, &[file_path.clone()]))
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("Failed to set file: {e}"), None))?;
+                return Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Uploaded '{filename}' to '{selector}' in the frame whose URL contains \"{url_piece}\""
+                ))]));
+            }
+            // A selector query stops at shadow roots and at frames inside the frame. The frame described
+            // whole, shadow roots and nested documents included, still holds its first file input.
+            let whole = self.execute_reconnect(target_id.as_deref(), commands::describe_node_whole(iframe))
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to describe the frame whole: {e}"), None))?;
+            let backend_node_id = whole
+                .get("node")
+                .and_then(first_file_input_backend_node_id)
+                .ok_or_else(|| McpError::invalid_params(
+                    format!("No file input anywhere in the frame whose URL contains \"{url_piece}\" (its shadow roots and nested frames included); '{selector}' found nothing either"),
+                    None,
+                ))?;
+            self.execute_reconnect(target_id.as_deref(), commands::set_file_input_files_by_backend_node(backend_node_id, &[file_path.clone()]))
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to set file: {e}"), None))?;
+            return Ok(CallToolResult::success(vec![Content::text(format!(
+                "Uploaded '{filename}' to the first file input inside the frame whose URL contains \"{url_piece}\" (in a shadow root or nested frame; '{selector}' itself found nothing)"
+            ))]));
         }
 
         // Get a remote object reference to the input element (not returnByValue — we need objectId).
@@ -1141,12 +1305,137 @@ impl CausewayServer {
             .await
             .map_err(|e| McpError::internal_error(format!("Failed to set file: {e}"), None))?;
 
-        let filename = path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&file_path);
-
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Uploaded '{filename}' to '{selector}'"
+        ))]))
+    }
+
+    #[tool(description = "Click a field at its coordinates and type text into it, for fields inside an iframe of another origin that no selector can reach. The click gives the field focus; the text is inserted as a paste would be. Select the field's existing text first (keyboard_chord Ctrl+A after a click) if it must be replaced.")]
+    async fn type_text_at(
+        &self,
+        Parameters(TypeTextAtParams { x, y, text, target_id }): Parameters<TypeTextAtParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.execute_seq_reconnect(target_id.as_deref(), commands::click(x, y))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to click the field at ({x}, {y}): {e}"), None))?;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        self.execute_reconnect(target_id.as_deref(), commands::insert_text(&text))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to type into the field at ({x}, {y}): {e}"), None))?;
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "Typed {} characters into the field at ({x}, {y})", text.chars().count()
+        ))]))
+    }
+
+    #[tool(description = "Drop a file onto a drop zone, as dragging it in from the desktop would: the drag enters, hovers and drops at the coordinates, carrying the real file. For drop zones that take files without a visible input, inside an iframe or not. No OS dialog opens.")]
+    async fn drop_file(
+        &self,
+        Parameters(DropFileParams { file_path, x, y, target_id }): Parameters<DropFileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = std::path::Path::new(&file_path);
+        if !path.exists() {
+            return Err(McpError::invalid_params(format!("File not found: {file_path}"), None));
+        }
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or(&file_path).to_owned();
+        self.execute_seq_reconnect(target_id.as_deref(), commands::drop_files(x, y, &[file_path.clone()]))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Drop failed: {e}"), None))?;
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "Dropped '{filename}' at ({x}, {y})"
+        ))]))
+    }
+
+    #[tool(description = "Read the text of an iframe of another origin (a payments or identity frame, say), which page scripts and read_page cannot reach: the frame is found by a piece of its URL and its document is read whole by the DOM agent, shadow roots included. Returns the frame's text nodes in document order, one per line.")]
+    async fn read_frame_text(
+        &self,
+        Parameters(ReadFrameTextParams { frame, target_id }): Parameters<ReadFrameTextParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let root = self.execute_reconnect(target_id.as_deref(), commands::get_document_root())
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to read the page's document: {e}"), None))?
+            .get("root").and_then(|r| r.get("nodeId")).and_then(|n| n.as_i64())
+            .ok_or_else(|| McpError::internal_error("The page's document has no node id".to_owned(), None))?;
+        let iframe_selector = format!("iframe[src*={}]", serde_json::to_string(&frame).unwrap());
+        let iframe = self.execute_reconnect(target_id.as_deref(), commands::query_selector_in(root, &iframe_selector))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to look for the frame: {e}"), None))?
+            .get("nodeId").and_then(|n| n.as_i64()).filter(|n| *n != 0)
+            .ok_or_else(|| McpError::invalid_params(format!("No frame whose URL contains \"{frame}\" is in the page"), None))?;
+        let whole = self.execute_reconnect(target_id.as_deref(), commands::describe_node_whole(iframe))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to describe the frame whole: {e}"), None))?;
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(node) = whole.get("node") {
+            collect_text_nodes(node, &mut lines);
+        }
+        if lines.is_empty() {
+            return Ok(CallToolResult::success(vec![Content::text(format!(
+                "The frame whose URL contains \"{frame}\" has no text the DOM agent can see (an out-of-process frame, or still loading)"
+            ))]));
+        }
+        Ok(CallToolResult::success(vec![Content::text(lines.join("\n"))]))
+    }
+
+    #[tool(description = "Upload a file through the page's own file picker: the browser's file chooser is intercepted, the control that opens it (a Browse button, inside an iframe or not) is clicked at its coordinates, and the file is handed to the input the browser names. No OS dialog opens. For an input that exists only after the click, or that lives in a frame of another origin.")]
+    async fn upload_file_via_chooser(
+        &self,
+        Parameters(UploadFileViaChooserParams { file_path, x, y, timeout_ms, target_id }): Parameters<UploadFileViaChooserParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = std::path::Path::new(&file_path);
+        if !path.exists() {
+            return Err(McpError::invalid_params(format!("File not found: {file_path}"), None));
+        }
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or(&file_path).to_owned();
+
+        self.execute_reconnect(target_id.as_deref(), commands::intercept_file_chooser(true))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to intercept the file chooser: {e}"), None))?;
+
+        // Listen before clicking, on this tab's own session, so the picker's announcement is not missed
+        // and a sibling tab's picker is not mistaken for ours.
+        let (mut receiver, my_session_id) = {
+            let conn = self.live.get().await.ok_or(McpError::internal_error("Not connected", None))?;
+            let receiver = cdp::subscribe_events(&conn);
+            let session_id = self.session_for(target_id.as_deref()).await.ok().map(|(_, sid)| sid);
+            (receiver, session_id)
+        };
+
+        self.execute_seq_reconnect(target_id.as_deref(), commands::click(x, y))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to click the control at ({x}, {y}): {e}"), None))?;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.unwrap_or(10_000));
+        let mut opened: Option<serde_json::Value> = None;
+        while opened.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() { break; }
+            match tokio::time::timeout(remaining, receiver.recv()).await {
+                Ok(Ok(event)) if event.method == "Page.fileChooserOpened" && event.session_id.as_deref() == my_session_id.as_deref() => {
+                    opened = Some(event.params);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+        // The interception is lifted whether or not a picker opened, so the page is left as it was found.
+        self.execute_reconnect(target_id.as_deref(), commands::intercept_file_chooser(false)).await.ok();
+
+        let params = opened.ok_or_else(|| McpError::internal_error(
+            format!("No file chooser opened within the wait after clicking ({x}, {y}); nothing was uploaded"),
+            None,
+        ))?;
+        let backend_node_id = params.get("backendNodeId").and_then(|n| n.as_i64()).ok_or_else(|| McpError::internal_error(
+            "The page opened its file picker without a file input (the File System Access API); the browser offers no way to hand that picker a file".to_owned(),
+            None,
+        ))?;
+        self.execute_reconnect(target_id.as_deref(), commands::set_file_input_files_by_backend_node(backend_node_id, &[file_path.clone()]))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to set file: {e}"), None))?;
+
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "Uploaded '{filename}' through the file picker opened by the control at ({x}, {y})"
         ))]))
     }
 
@@ -3020,6 +3309,24 @@ impl CausewayServer {
                     .collect()
             })
             .unwrap_or_default();
+
+        // The browser process can restart while its endpoint stays reachable — an
+        // Edge auto-update/restore looks identical to the user but is a fresh
+        // process, and CDP mints a new browserContextId per process. The relaunch
+        // branch above only clears the stale lock when the browser was unreachable;
+        // a reachable restart slips past it, leaving us locked to a context id no
+        // live tab carries. Detect that here: a lock that matches zero live tabs
+        // while other tabs exist is dead — drop it so we re-derive the real context
+        // from what the browser actually has, instead of trying (and failing) to
+        // open a tab in a context the new process has never heard of.
+        if locked_ctx.is_some()
+            && !page_targets.is_empty()
+            && !page_targets.iter().any(|(_, ctx)| ctx.as_deref() == locked_ctx.as_deref())
+        {
+            tracing::info!("Locked browserContextId matches no live tab — browser restarted; re-deriving from live targets");
+            locked_ctx = None;
+            *self.sticky_browser_context_id.lock().await = None;
+        }
 
         // Step 3: pick a target, never leaving our locked profile.
         let in_locked = |ctx: &Option<String>| -> bool {

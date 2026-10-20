@@ -147,6 +147,75 @@ pub fn set_file_input_files(object_id: &str, files: &[String]) -> (&'static str,
     ("DOM.setFileInputFiles", json!({ "objectId": object_id, "files": files }))
 }
 
+/// The page's document node alone (depth 0), the root every DOM query starts from.
+pub fn get_document_root() -> (&'static str, Value) {
+    ("DOM.getDocument", json!({ "depth": 0 }))
+}
+
+/// The first node matching a selector inside one document or node, by that node's id.
+pub fn query_selector_in(node_id: i64, selector: &str) -> (&'static str, Value) {
+    ("DOM.querySelector", json!({ "nodeId": node_id, "selector": selector }))
+}
+
+/// One node described with the document inside it (an iframe's contentDocument), which page
+/// scripts cannot reach when the frame is of another origin but the DOM agent can.
+pub fn describe_node_with_its_document(node_id: i64) -> (&'static str, Value) {
+    ("DOM.describeNode", json!({ "nodeId": node_id, "depth": 0, "pierce": true }))
+}
+
+/// Nodes known only by backend id made addressable by node id.
+pub fn push_backend_nodes(backend_node_ids: &[i64]) -> (&'static str, Value) {
+    ("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backend_node_ids }))
+}
+
+/// One node described with everything inside it, every depth, shadow roots and frames' documents included.
+pub fn describe_node_whole(node_id: i64) -> (&'static str, Value) {
+    ("DOM.describeNode", json!({ "nodeId": node_id, "depth": -1, "pierce": true }))
+}
+
+/// Set files on a file input element known by its backend node id. Bypasses the OS file picker entirely.
+pub fn set_file_input_files_by_backend_node(backend_node_id: i64, files: &[String]) -> (&'static str, Value) {
+    ("DOM.setFileInputFiles", json!({ "backendNodeId": backend_node_id, "files": files }))
+}
+
+/// Intercept (or stop intercepting) the browser's file chooser: while on, a click that would open the
+/// OS file picker instead announces Page.fileChooserOpened, naming the input that asked for a file.
+pub fn intercept_file_chooser(enabled: bool) -> (&'static str, Value) {
+    ("Page.setInterceptFileChooserDialog", json!({ "enabled": enabled }))
+}
+
+/// One drag event carrying real files, as a drop of files from the desktop carries them.
+pub fn drag_event_with_files(event_type: &str, x: f64, y: f64, files: &[String]) -> (&'static str, Value) {
+    (
+        "Input.dispatchDragEvent",
+        json!({
+            "type": event_type,
+            "x": x,
+            "y": y,
+            "data": { "items": [], "files": files, "dragOperationsMask": 1 },
+        }),
+    )
+}
+
+/// Text inserted into whatever has focus, as pasting it would, in any frame.
+pub fn insert_text(text: &str) -> (&'static str, Value) {
+    ("Input.insertText", json!({ "text": text }))
+}
+
+/// The whole drop of files onto a point: enter, hover, drop.
+pub fn drop_files(x: f64, y: f64, files: &[String]) -> Vec<(&'static str, Value)> {
+    vec![
+        drag_event_with_files("dragEnter", x, y, files),
+        drag_event_with_files("dragOver", x, y, files),
+        drag_event_with_files("drop", x, y, files),
+    ]
+}
+
+/// Set files on a file input element found by its DOM node id. Bypasses the OS file picker entirely.
+pub fn set_file_input_files_by_node(node_id: i64, files: &[String]) -> (&'static str, Value) {
+    ("DOM.setFileInputFiles", json!({ "nodeId": node_id, "files": files }))
+}
+
 /// Set a cookie. url is used to infer domain/path if domain is not provided.
 pub fn set_cookie(name: &str, value: &str, url: Option<&str>, domain: Option<&str>, path: Option<&str>) -> (&'static str, Value) {
     let mut params = json!({ "name": name, "value": value });

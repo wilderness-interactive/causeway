@@ -130,6 +130,25 @@ pub fn scroll(x: f64, y: f64) -> (&'static str, Value) {
     evaluate(&format!("window.scrollBy({x}, {y})"))
 }
 
+/// One notch of a mouse wheel, in pixels: Chromium on Windows moves the page 100 pixels for each notch a wheel turns.
+pub const WHEEL_NOTCH_PIXELS: f64 = 100.0;
+
+/// Turn the mouse wheel by one notch at a point in the page; a positive delta turns the page down.
+/// Returns ("Input.dispatchMouseEvent", params).
+pub fn wheel_notch(x: f64, y: f64, delta_y: f64) -> (&'static str, Value) {
+    (
+        "Input.dispatchMouseEvent",
+        json!({
+            "type": "mouseWheel",
+            "x": x,
+            "y": y,
+            "deltaX": 0,
+            "deltaY": delta_y,
+            "pointerType": "mouse",
+        }),
+    )
+}
+
 /// Evaluate an expression, returning the remote object reference (not the value).
 /// Use when you need a nodeId for DOM operations.
 pub fn evaluate_ref(expression: &str) -> (&'static str, Value) {

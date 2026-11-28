@@ -70,6 +70,18 @@ pub struct ScrollParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WheelParams {
+    #[schemars(description = "Notches to turn the mouse wheel: positive turns the page down, negative turns it up. Each notch is one real wheel event of 100 pixels.")]
+    pub notches: i32,
+    #[schemars(description = "Where the pointer rests while the wheel turns, in pixels from the window's left edge; the middle of the window when x and y are not both given")]
+    pub x: Option<f64>,
+    #[schemars(description = "Where the pointer rests while the wheel turns, in pixels from the window's top edge; the middle of the window when x and y are not both given")]
+    pub y: Option<f64>,
+    #[schemars(description = "Turn the wheel in a specific tab (target_id from list_tabs/new_tab) instead of the default tab. Pass this for concurrent multi-agent use so each agent only ever touches its own tab.")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SelectOptionParams {
     #[schemars(description = "CSS selector of the <select> element")]
     pub selector: String,
@@ -457,7 +469,7 @@ pub struct EmulateDeviceParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ChainParams {
-    #[schemars(description = "Array of actions to execute sequentially with natural delays between them. Each action is an object with an \"action\" field and the parameters for that action.\n\nSupported actions and their parameters:\n- click: { selector } — click by CSS selector\n- click_text: { text, tag? } — click by visible text\n- click_link: { text, index? } — click interactive element by text\n- type_text: { selector, text, clear? } — type into a field\n- press_key: { key } — press a key (Enter, Tab, Escape, etc.)\n- keyboard_chord: { chord } — key combo (Ctrl+A, Ctrl+Shift+T, etc.)\n- select_option: { selector, value } — select dropdown option\n- scroll: { x?, y? } — scroll by pixels\n- wait_for: { selector, timeout_ms? } — wait for element to appear\n- wait_for_text: { text, selector?, timeout_ms? } — wait for text to appear\n- navigate: { url } — navigate to URL\n- evaluate_js: { expression } — run JavaScript\n- toggle: { label, checked? } — toggle checkbox/radio by label text\n\nExample: [{\"action\":\"click_text\",\"text\":\"Email\"},{\"action\":\"type_text\",\"selector\":\"#email\",\"text\":\"hi@example.com\"},{\"action\":\"press_key\",\"key\":\"Tab\"},{\"action\":\"type_text\",\"selector\":\"#password\",\"text\":\"secret\"},{\"action\":\"click_text\",\"text\":\"Sign in\"}]")]
+    #[schemars(description = "Array of actions to execute sequentially with natural delays between them. Each action is an object with an \"action\" field and the parameters for that action.\n\nSupported actions and their parameters:\n- click: { selector } — click by CSS selector\n- click_text: { text, tag? } — click by visible text\n- click_link: { text, index? } — click interactive element by text\n- type_text: { selector, text, clear? } — type into a field\n- press_key: { key } — press a key (Enter, Tab, Escape, etc.)\n- keyboard_chord: { chord } — key combo (Ctrl+A, Ctrl+Shift+T, etc.)\n- select_option: { selector, value } — select dropdown option\n- scroll: { x?, y? } — scroll by pixels\n- wheel: { notches, x?, y? } — turn the mouse wheel by whole notches (real wheel events, 100 px each, positive is down)\n- wait_for: { selector, timeout_ms? } — wait for element to appear\n- wait_for_text: { text, selector?, timeout_ms? } — wait for text to appear\n- navigate: { url } — navigate to URL\n- evaluate_js: { expression } — run JavaScript\n- toggle: { label, checked? } — toggle checkbox/radio by label text\n\nExample: [{\"action\":\"click_text\",\"text\":\"Email\"},{\"action\":\"type_text\",\"selector\":\"#email\",\"text\":\"hi@example.com\"},{\"action\":\"press_key\",\"key\":\"Tab\"},{\"action\":\"type_text\",\"selector\":\"#password\",\"text\":\"secret\"},{\"action\":\"click_text\",\"text\":\"Sign in\"}]")]
     pub steps: Vec<serde_json::Value>,
     #[schemars(description = "Base delay between steps in milliseconds. Each step sleeps for this duration ±100ms (randomized). Default: 1000")]
     pub delay_ms: Option<u64>,
@@ -1951,6 +1963,20 @@ impl CausewayServer {
         ))]))
     }
 
+    #[tool(description = "Turn the mouse wheel by whole notches, the way a hand on a wheel mouse scrolls. The pointer moves to one point in the page (the middle of the window unless x and y are given), then each notch is a real mouse-wheel event of 100 pixels, with the 40 to 110 ms gap a turning wheel leaves between notches. Positive notches turn the page down, negative turn it up. The page receives genuine wheel input, where scroll moves it by script.")]
+    async fn wheel(
+        &self,
+        Parameters(WheelParams { notches, x, y, target_id }): Parameters<WheelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (point_x, point_y) = self.turn_the_wheel(target_id.as_deref(), notches, x, y)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Wheel failed: {e}"), None))?;
+
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "Turned the wheel {notches} notches at ({point_x:.0}, {point_y:.0})"
+        ))]))
+    }
+
     #[tool(description = "Hover over an element by CSS selector. Useful for revealing dropdown menus, tooltips, or hover states.")]
     async fn hover(
         &self,
@@ -3207,6 +3233,43 @@ impl CausewayServer {
         self.exec_with_reconnect(target_id, method, params).await
     }
 
+    /// The mouse wheel turned by whole notches at one point in the page: the pointer moves to the point (the middle of
+    /// the window unless both x and y are given), then one real wheel event per notch, 40 to 110 ms apart.
+    /// Returns the point the wheel turned at.
+    async fn turn_the_wheel(&self, target_id: Option<&str>, notches: i32, x: Option<f64>, y: Option<f64>) -> Result<(f64, f64), String> {
+        use rand::Rng;
+        let (point_x, point_y) = match (x, y) {
+            (Some(given_x), Some(given_y)) => (given_x, given_y),
+            _ => {
+                let answer = self.execute_reconnect(target_id, commands::evaluate("({ x: window.innerWidth / 2, y: window.innerHeight / 2 })"))
+                    .await
+                    .map_err(|e| format!("reading the middle of the window: {e}"))?;
+                let middle = answer.get("result").and_then(|r| r.get("value"))
+                    .ok_or_else(|| "the page did not report the size of its window".to_owned())?;
+                let middle_x = middle.get("x").and_then(|v| v.as_f64())
+                    .ok_or_else(|| "the window's width came back as no number".to_owned())?;
+                let middle_y = middle.get("y").and_then(|v| v.as_f64())
+                    .ok_or_else(|| "the window's height came back as no number".to_owned())?;
+                (middle_x, middle_y)
+            }
+        };
+        self.execute_reconnect(target_id, commands::mouse_event("mouseMoved", point_x, point_y, "none", 0))
+            .await
+            .map_err(|e| format!("moving the pointer to ({point_x:.0}, {point_y:.0}): {e}"))?;
+        let turn = if notches < 0 { -commands::WHEEL_NOTCH_PIXELS } else { commands::WHEEL_NOTCH_PIXELS };
+        let total = notches.unsigned_abs();
+        for notch in 1..=total {
+            if notch > 1 {
+                let gap = rand::rng().random_range(40u64..=110);
+                tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+            }
+            self.execute_reconnect(target_id, commands::wheel_notch(point_x, point_y, turn))
+                .await
+                .map_err(|e| format!("notch {notch} of {total}: {e}"))?;
+        }
+        Ok((point_x, point_y))
+    }
+
     /// Execute a CDP command sequence with reconnect on failure.
     async fn execute_seq_reconnect(&self, target_id: Option<&str>, commands: Vec<(&'static str, serde_json::Value)>) -> Result<serde_json::Value, cdp::CdpError> {
         let result = match self.session_for(target_id).await {
@@ -4104,7 +4167,7 @@ impl CausewayServer {
         ))]))
     }
 
-    #[tool(description = "Batch multiple browser actions into one call with human-like timing. PREFER THIS over calling click/type_text/press_key individually when you have 2+ steps planned — it's faster (one round-trip vs many) and adds natural ~1s delays between steps. Supports: click, click_text, click_link, type_text, press_key, keyboard_chord, select_option, scroll, wait_for, wait_for_text, navigate, evaluate_js. Each step can override the delay with a 'sleep' field (ms). Stops on first failure and reports which step failed. Example: filling a login form is one chain call, not five separate tool calls.")]
+    #[tool(description = "Batch multiple browser actions into one call with human-like timing. PREFER THIS over calling click/type_text/press_key individually when you have 2+ steps planned — it's faster (one round-trip vs many) and adds natural ~1s delays between steps. Supports: click, click_text, click_link, type_text, press_key, keyboard_chord, select_option, scroll, wheel, wait_for, wait_for_text, navigate, evaluate_js. Each step can override the delay with a 'sleep' field (ms). Stops on first failure and reports which step failed. Example: filling a login form is one chain call, not five separate tool calls.")]
     async fn chain(
         &self,
         Parameters(ChainParams { steps, delay_ms, target_id }): Parameters<ChainParams>,
@@ -4305,6 +4368,16 @@ impl CausewayServer {
                         .map_err(|e| McpError::internal_error(format!("Step {}: scroll failed: {e}", i + 1), None))?;
                     format!("Scrolled ({x:.0}, {y:.0})")
                 }
+                "wheel" => {
+                    let notches = step.get("notches").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        McpError::invalid_params(format!("Step {}: wheel requires \"notches\"", i + 1), None)
+                    })? as i32;
+                    let x = step.get("x").and_then(|v| v.as_f64());
+                    let y = step.get("y").and_then(|v| v.as_f64());
+                    let (point_x, point_y) = self.turn_the_wheel(target_id.as_deref(), notches, x, y).await
+                        .map_err(|e| McpError::internal_error(format!("Step {}: wheel failed: {e}", i + 1), None))?;
+                    format!("Turned the wheel {notches} notches at ({point_x:.0}, {point_y:.0})")
+                }
                 "wait_for" => {
                     let selector = step.get("selector").and_then(|v| v.as_str()).ok_or_else(|| {
                         McpError::invalid_params(format!("Step {}: wait_for requires \"selector\"", i + 1), None)
@@ -4444,7 +4517,7 @@ impl CausewayServer {
                 }
                 unknown => {
                     return Err(McpError::invalid_params(
-                        format!("Step {}: unknown action \"{unknown}\". Supported: click, click_text, click_link, type_text, press_key, keyboard_chord, select_option, scroll, wait_for, wait_for_text, navigate, evaluate_js, toggle", i + 1),
+                        format!("Step {}: unknown action \"{unknown}\". Supported: click, click_text, click_link, type_text, press_key, keyboard_chord, select_option, scroll, wheel, wait_for, wait_for_text, navigate, evaluate_js, toggle", i + 1),
                         None,
                     ));
                 }
